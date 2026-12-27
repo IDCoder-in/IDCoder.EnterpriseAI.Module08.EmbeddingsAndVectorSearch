@@ -4,17 +4,18 @@
 
 Keyword search is strong when the user types an exact SKU. Semantic search is strong when the user types a description. **Hybrid search** combines both scores.
 
-This lab gives a keyword hit a bonus and then ranks the catalog for the query `SKU-TEA hot drink`.
+This lab ranks the catalog for `SKU-TEA hot drink`, `SKU-MUG`, and an empty query.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `HybridSearch`.
 
-The application must print a ranked list. `SKU-TEA` must be first for `SKU-TEA hot drink`.
+`SKU-TEA` must be first for `SKU-TEA hot drink`. `SKU-MUG` must be first for `SKU-MUG`. An empty query must be rejected.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
@@ -46,47 +47,41 @@ using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Embeddings;
 
-string queryText = "SKU-TEA hot drink";
-var catalog = new[]
+var products = new Dictionary<string, string>
 {
-    new { Sku = "SKU-TEA", Text = "masala tea hot drink beverage" },
-    new { Sku = "SKU-MUG", Text = "ceramic mug cup kitchenware" }
+    ["SKU-TEA"] = "SKU-TEA masala tea hot drink beverage",
+    ["SKU-MUG"] = "SKU-MUG ceramic mug cup kitchenware"
 };
 
 IEmbeddingGenerator<string, Embedding<float>> generator = CreateGenerator();
-Embedding<float> query = await generator.GenerateAsync(queryText);
+await RankAsync(generator, products, "SKU-TEA hot drink");
+await RankAsync(generator, products, "SKU-MUG");
+await RankAsync(generator, products, "");
 
-var ranked = new List<(string Sku, double Score)>();
-foreach (var item in catalog)
+static async Task RankAsync(
+    IEmbeddingGenerator<string, Embedding<float>> generator,
+    Dictionary<string, string> products,
+    string query)
 {
-    Embedding<float> embedding = await generator.GenerateAsync(item.Text);
-    double semantic = Cosine(query.Vector.Span, embedding.Vector.Span);
-    double keyword = item.Sku.Contains(queryText, StringComparison.OrdinalIgnoreCase) ||
-                     queryText.Contains(item.Sku, StringComparison.OrdinalIgnoreCase) ||
-                     item.Text.Contains("tea", StringComparison.OrdinalIgnoreCase) && queryText.Contains("tea", StringComparison.OrdinalIgnoreCase)
-        ? 0.25
-        : 0;
-    ranked.Add((item.Sku, semantic + keyword));
-}
-
-foreach (var item in ranked.OrderByDescending(item => item.Score))
-{
-    Console.WriteLine($"{item.Sku} {item.Score:0.000}");
-}
-
-static IEmbeddingGenerator<string, Embedding<float>> CreateGenerator()
-{
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    if (string.IsNullOrWhiteSpace(query))
     {
-        return new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator();
+        Console.WriteLine("Query '': rejected");
+        return;
     }
 
-    return new EmbeddingClient(
-        model: "nomic-embed-text",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIEmbeddingGenerator();
+    Embedding<float> queryEmbedding = await generator.GenerateAsync(query);
+    var ranked = new List<(string Sku, double Score)>();
+    foreach ((string sku, string text) in products)
+    {
+        Embedding<float> embedding = await generator.GenerateAsync(text);
+        double vectorScore = Cosine(queryEmbedding.Vector.Span, embedding.Vector.Span);
+        double keywordScore = text.Contains(query, StringComparison.OrdinalIgnoreCase) || query.Contains(sku, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        double hybrid = (0.5 * vectorScore) + (0.5 * keywordScore);
+        ranked.Add((sku, hybrid));
+    }
+
+    string winner = ranked.OrderByDescending(item => item.Score).First().Sku;
+    Console.WriteLine($"Query '{query}': {winner}");
 }
 
 static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
@@ -102,6 +97,21 @@ static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
     }
 
     return dot / (Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm));
+}
+
+static IEmbeddingGenerator<string, Embedding<float>> CreateGenerator()
+{
+    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+    if (!string.IsNullOrWhiteSpace(openAiKey))
+    {
+        return new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator();
+    }
+
+    return new EmbeddingClient(
+        model: "nomic-embed-text",
+        credential: new ApiKeyCredential("ollama"),
+        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
+        .AsIEmbeddingGenerator();
 }
 ```
 
@@ -119,11 +129,15 @@ dotnet run
 
 ## 6. Expected Output
 
-The scores vary. The first printed SKU must be `SKU-TEA`.
+```text
+Query 'SKU-TEA hot drink': SKU-TEA
+Query 'SKU-MUG': SKU-MUG
+Query '': rejected
+```
 
 ## 7. Verification
 
-1. Confirm two ranked lines are printed.
-2. Confirm `SKU-TEA` is first.
-3. Confirm the score includes a keyword bonus when the query contains the SKU.
-4. Change the query to `SKU-MUG` and confirm `SKU-MUG` can rank first.
+1. Confirm the mixed query ranks `SKU-TEA` first.
+2. Confirm the exact SKU query ranks `SKU-MUG` first.
+3. Confirm the empty query is rejected.
+4. Confirm both keyword and vector scores are used.

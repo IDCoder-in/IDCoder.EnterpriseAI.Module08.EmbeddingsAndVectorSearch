@@ -1,6 +1,8 @@
 # Module 08 – Embeddings and Vector Search
 
-This module teaches semantic search for enterprise documents and knowledge bases. You will generate embeddings, measure similarity, and store vectors in PostgreSQL, Azure AI Search, and Redis. Later labs add metadata filters and hybrid search, then compare keyword search with semantic search.
+This module builds semantic search for the Northwind Retail catalog. You will generate embeddings, measure similarity, and store vectors in PostgreSQL, Redis Stack, and optionally Azure AI Search. Later labs add warehouse filters and hybrid search, then compare keyword search with semantic search.
+
+Each lab uses a local catalog with `SKU-TEA`, `SKU-MUG`, and warehouse metadata. Labs print more than one query variation and include corner cases such as an empty query, an unknown warehouse, or a missing Azure setting.
 
 ## Learning objectives
 
@@ -8,25 +10,28 @@ This module teaches semantic search for enterprise documents and knowledge bases
 - Generate text embeddings from a .NET application.
 - Compute cosine similarity and vector distance.
 - Implement semantic search over enterprise content.
-- Store and query vectors in PostgreSQL, Azure AI Search, and Redis.
+- Store and query vectors in PostgreSQL, Redis, and Azure AI Search.
 - Filter results by metadata.
 - Combine keyword and vector search.
 - Compare keyword search with semantic search on the same corpus.
+- Handle empty queries, unknown filters, and missing cloud settings.
 
 ## Prerequisites
 
 - C# and ASP.NET Core experience.
 - Embedding concepts from Module 05 or Module 06.
+- Docker Desktop running.
 
 ## Required software and technology
 
 - .NET 10 SDK
 - Git
 - Docker Desktop
+- SQL Server container `learnpath-sql` for the catalog
 - An embedding model provider: OpenAI or a local Ollama model. Groq is used for chat labs; embeddings use OpenAI or Ollama.
 - PostgreSQL with vector support container `learnpath-pgvector`
 - Redis Stack container `learnpath-redis-stack`
-- An Azure subscription and Azure AI Search service for the Azure lab
+- An Azure subscription and Azure AI Search service for the Azure path in Lab 06. The same lab can run locally with pgvector when Azure is not configured.
 
 ## Labs
 
@@ -43,4 +48,4 @@ This module teaches semantic search for enterprise documents and knowledge bases
 
 ## Recommended learning sequence
 
-Follow the labs in the order listed above. Learn embeddings and similarity before you store vectors in an external engine.
+Follow the labs in the order listed above. Learn embeddings and similarity before you store vectors in an external engine. Run each lab with the happy-path query, then repeat the corner cases in the verification section.

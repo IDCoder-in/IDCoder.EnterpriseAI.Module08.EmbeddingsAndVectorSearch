@@ -2,25 +2,26 @@
 
 ## 1. Context
 
-Hand-written vectors are useful for learning. A real search system generates embeddings from a model. OpenAI can embed text with `text-embedding-3-small`. Groq currently has no embedding model in this LearnPath, so a Groq-only setup uses Ollama `nomic-embed-text`.
+Hand-written vectors are useful for learning. A real catalog search generates embeddings from a model. OpenAI can embed text with `text-embedding-3-small`. Groq currently has no embedding model in this LearnPath, so a Groq-only setup uses Ollama `nomic-embed-text`.
 
-This lab embeds `SKU-TEA` and `SKU-MUG` descriptions and prints the vector length.
+This lab loads `SKU-TEA` and `SKU-MUG` from SQL Server, embeds both descriptions, and also tries an empty description as a corner case.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `TextEmbeddings`.
 
-The application must print a provider name and a vector length greater than 0.
+The application must print a provider name, two vector lengths greater than 0, and `Empty text: rejected`.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
-$env:OPENAI_API_KEY = "<your-openai-key>"
+docker start learnpath-sql
 docker start learnpath-ollama
 docker exec learnpath-ollama ollama pull nomic-embed-text
 ```
@@ -38,37 +39,104 @@ dotnet new console -n TextEmbeddings -f net10.0
 cd TextEmbeddings
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Microsoft.Data.SqlClient --version 6.1.8
 ```
 
 ### Step 2 – Replace Program.cs
 
 ```csharp
 using System.ClientModel;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Embeddings;
 
-(string provider, IEmbeddingGenerator<string, Embedding<float>> generator) = CreateGenerator();
-Embedding<float> tea = await generator.GenerateAsync("SKU-TEA masala tea 12.50");
-Embedding<float> mug = await generator.GenerateAsync("SKU-MUG ceramic mug 7.08");
+await SeedCatalogAsync();
+List<(string Sku, string Description)> products = await ReadCatalogAsync();
 
-Console.WriteLine($"Provider: {provider}");
-Console.WriteLine($"SKU-TEA length {tea.Vector.Length}");
-Console.WriteLine($"SKU-MUG length {mug.Vector.Length}");
+string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+Console.WriteLine(string.IsNullOrWhiteSpace(openAiKey) ? "Provider: Ollama" : "Provider: OpenAI");
 
-static (string Provider, IEmbeddingGenerator<string, Embedding<float>> Generator) CreateGenerator()
+IEmbeddingGenerator<string, Embedding<float>> generator = CreateGenerator();
+foreach ((string sku, string description) in products)
+{
+    Embedding<float> embedding = await generator.GenerateAsync(description);
+    Console.WriteLine($"{sku} vector length {embedding.Vector.Length}");
+}
+
+try
+{
+    await EmbedOrRejectAsync(generator, "   ");
+}
+catch (InvalidOperationException ex)
+{
+    Console.WriteLine($"Empty text: {ex.Message}");
+}
+
+static async Task EmbedOrRejectAsync(IEmbeddingGenerator<string, Embedding<float>> generator, string text)
+{
+    if (string.IsNullOrWhiteSpace(text))
+    {
+        throw new InvalidOperationException("rejected");
+    }
+
+    await generator.GenerateAsync(text);
+}
+
+static async Task SeedCatalogAsync()
+{
+    const string master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
+    await using (SqlConnection connection = new(master))
+    {
+        await connection.OpenAsync();
+        await using SqlCommand createDb = new("IF DB_ID('NorthwindCatalog02') IS NULL CREATE DATABASE [NorthwindCatalog02];", connection);
+        await createDb.ExecuteNonQueryAsync();
+    }
+
+    await using SqlConnection db = new("Server=localhost,1433;Database=NorthwindCatalog02;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True");
+    await db.OpenAsync();
+    await using SqlCommand seed = new("""
+        IF OBJECT_ID('dbo.Products') IS NULL
+        CREATE TABLE dbo.Products (Sku nvarchar(20) PRIMARY KEY, Description nvarchar(200) NOT NULL);
+        MERGE dbo.Products AS target
+        USING (VALUES
+            ('SKU-TEA', 'masala tea hot drink beverage'),
+            ('SKU-MUG', 'ceramic mug cup kitchenware')) AS source(Sku, Description)
+        ON target.Sku = source.Sku
+        WHEN MATCHED THEN UPDATE SET Description = source.Description
+        WHEN NOT MATCHED THEN INSERT VALUES (source.Sku, source.Description);
+        """, db);
+    await seed.ExecuteNonQueryAsync();
+}
+
+static async Task<List<(string Sku, string Description)>> ReadCatalogAsync()
+{
+    List<(string Sku, string Description)> products = [];
+    await using SqlConnection db = new("Server=localhost,1433;Database=NorthwindCatalog02;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True");
+    await db.OpenAsync();
+    await using SqlCommand command = new("SELECT Sku, Description FROM dbo.Products ORDER BY Sku", db);
+    await using SqlDataReader reader = await command.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        products.Add((reader.GetString(0), reader.GetString(1)));
+    }
+
+    return products;
+}
+
+static IEmbeddingGenerator<string, Embedding<float>> CreateGenerator()
 {
     string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
     if (!string.IsNullOrWhiteSpace(openAiKey))
     {
-        return ("OpenAI", new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator());
+        return new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator();
     }
 
-    EmbeddingClient ollama = new(
+    return new EmbeddingClient(
         model: "nomic-embed-text",
         credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") });
-    return ("Ollama", ollama.AsIEmbeddingGenerator());
+        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
+        .AsIEmbeddingGenerator();
 }
 ```
 
@@ -86,17 +154,20 @@ dotnet run
 
 ## 6. Expected Output
 
-The length varies by model. The output must look similar to:
+The vector length depends on the model. Ollama `nomic-embed-text` prints `768`.
 
 ```text
 Provider: Ollama
-SKU-TEA length 768
-SKU-MUG length 768
+SKU-MUG vector length 768
+SKU-TEA vector length 768
+Empty text: rejected
 ```
+
+SKU order follows the SQL `ORDER BY Sku` result.
 
 ## 7. Verification
 
 1. Confirm the provider is `OpenAI` or `Ollama`.
-2. Confirm both vector lengths are greater than 0 and equal.
-3. Confirm a hosted key is not stored in source files.
-4. If `OPENAI_API_KEY` is not set, stop Ollama and rerun. The application must fail to connect.
+2. Confirm both vector lengths are greater than 0.
+3. Confirm the empty description is rejected.
+4. Confirm Groq is not used for embeddings.

@@ -7,22 +7,18 @@ The same catalog can answer two kinds of queries.
 - Keyword search for `SKU-MUG` finds the mug by exact text.
 - Semantic search for `hot drink` finds tea even though the query does not contain `tea`.
 
-This lab runs both searches on the same Northwind Retail catalog and prints both winners.
+This lab runs both searches on the same Northwind Retail catalog, then shows the corner case where keyword search misses a paraphrase.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `SearchComparison`.
 
-The application must print:
-
-```text
-Keyword SKU-MUG: SKU-MUG
-Semantic hot drink: SKU-TEA
-```
+The application must print the keyword winner, the semantic winner, and the paraphrase miss.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
@@ -54,46 +50,52 @@ using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Embeddings;
 
-var catalog = new[]
+var products = new Dictionary<string, string>
 {
-    new { Sku = "SKU-TEA", Text = "masala tea hot drink beverage" },
-    new { Sku = "SKU-MUG", Text = "ceramic mug cup kitchenware" }
+    ["SKU-TEA"] = "masala tea beverage",
+    ["SKU-MUG"] = "ceramic mug cup kitchenware"
 };
 
-string keywordHit = catalog.First(item => item.Sku.Contains("SKU-MUG", StringComparison.OrdinalIgnoreCase) ||
-                                          item.Text.Contains("SKU-MUG", StringComparison.OrdinalIgnoreCase)).Sku;
-Console.WriteLine($"Keyword SKU-MUG: {keywordHit}");
+Console.WriteLine($"Keyword SKU-MUG: {KeywordSearch(products, "SKU-MUG")}");
+Console.WriteLine($"Keyword hot drink: {KeywordSearch(products, "hot drink")}");
 
 IEmbeddingGenerator<string, Embedding<float>> generator = CreateGenerator();
-Embedding<float> query = await generator.GenerateAsync("hot drink");
-string semanticHit = "";
-double best = double.NegativeInfinity;
-foreach (var item in catalog)
+Console.WriteLine($"Semantic hot drink: {await SemanticSearchAsync(generator, products, "hot drink")}");
+Console.WriteLine($"Semantic kitchen cup: {await SemanticSearchAsync(generator, products, "kitchen cup")}");
+
+static string KeywordSearch(Dictionary<string, string> products, string query)
 {
-    Embedding<float> embedding = await generator.GenerateAsync(item.Text);
-    double score = Cosine(query.Vector.Span, embedding.Vector.Span);
-    if (score > best)
+    foreach ((string sku, string text) in products)
     {
-        best = score;
-        semanticHit = item.Sku;
+        if (sku.Contains(query, StringComparison.OrdinalIgnoreCase) || text.Contains(query, StringComparison.OrdinalIgnoreCase))
+        {
+            return sku;
+        }
     }
+
+    return "no keyword match";
 }
 
-Console.WriteLine($"Semantic hot drink: {semanticHit}");
-
-static IEmbeddingGenerator<string, Embedding<float>> CreateGenerator()
+static async Task<string> SemanticSearchAsync(
+    IEmbeddingGenerator<string, Embedding<float>> generator,
+    Dictionary<string, string> products,
+    string query)
 {
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    Embedding<float> queryEmbedding = await generator.GenerateAsync(query);
+    string bestSku = "";
+    double bestScore = double.NegativeInfinity;
+    foreach ((string sku, string text) in products)
     {
-        return new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator();
+        Embedding<float> embedding = await generator.GenerateAsync(text);
+        double score = Cosine(queryEmbedding.Vector.Span, embedding.Vector.Span);
+        if (score > bestScore)
+        {
+            bestScore = score;
+            bestSku = sku;
+        }
     }
 
-    return new EmbeddingClient(
-        model: "nomic-embed-text",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIEmbeddingGenerator();
+    return bestSku;
 }
 
 static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
@@ -109,6 +111,21 @@ static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
     }
 
     return dot / (Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm));
+}
+
+static IEmbeddingGenerator<string, Embedding<float>> CreateGenerator()
+{
+    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+    if (!string.IsNullOrWhiteSpace(openAiKey))
+    {
+        return new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator();
+    }
+
+    return new EmbeddingClient(
+        model: "nomic-embed-text",
+        credential: new ApiKeyCredential("ollama"),
+        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
+        .AsIEmbeddingGenerator();
 }
 ```
 
@@ -128,12 +145,14 @@ dotnet run
 
 ```text
 Keyword SKU-MUG: SKU-MUG
+Keyword hot drink: no keyword match
 Semantic hot drink: SKU-TEA
+Semantic kitchen cup: SKU-MUG
 ```
 
 ## 7. Verification
 
-1. Confirm keyword search returns `SKU-MUG`.
-2. Confirm semantic search returns `SKU-TEA`.
-3. Confirm the semantic query `hot drink` does not contain the word `tea`.
-4. Change the keyword query to `SKU-TEA` and confirm the keyword winner changes.
+1. Confirm keyword search finds `SKU-MUG`.
+2. Confirm keyword search misses the paraphrase `hot drink`.
+3. Confirm semantic search finds `SKU-TEA` for `hot drink`.
+4. Confirm semantic search finds `SKU-MUG` for `kitchen cup`.

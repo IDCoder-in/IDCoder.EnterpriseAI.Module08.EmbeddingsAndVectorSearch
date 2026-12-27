@@ -4,13 +4,13 @@
 
 In-memory search is enough for two products. A catalog needs durable storage. PostgreSQL with the `vector` extension can store embeddings and order rows by cosine distance.
 
-This lab stores `SKU-TEA` and `SKU-MUG` in PostgreSQL and queries the nearest product to `hot drink`.
+This lab stores `SKU-TEA` and `SKU-MUG` in pgvector, searches `hot drink` and `kitchen cup`, and rejects an empty query.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `PgVectorStore`.
 
-When PostgreSQL with pgvector is running, the application must print `SKU-TEA` as the nearest product for `hot drink`.
+When PostgreSQL with pgvector is running, the application must print `SKU-TEA` for `hot drink`, `SKU-MUG` for `kitchen cup`, and reject an empty query.
 
 ## 3. Prerequisites
 
@@ -61,7 +61,6 @@ using Pgvector;
 IEmbeddingGenerator<string, Embedding<float>> generator = CreateGenerator();
 Embedding<float> tea = await generator.GenerateAsync("masala tea hot drink beverage");
 Embedding<float> mug = await generator.GenerateAsync("ceramic mug cup kitchenware");
-Embedding<float> query = await generator.GenerateAsync("hot drink");
 int dimensions = tea.Vector.Length;
 
 NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
@@ -69,29 +68,41 @@ builder.UseVector();
 await using NpgsqlDataSource dataSource = builder.Build();
 await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
 
-await using (NpgsqlCommand enable = new("CREATE EXTENSION IF NOT EXISTS vector", connection))
-{
-    await enable.ExecuteNonQueryAsync();
-}
-
+await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
 await connection.ReloadTypesAsync();
-
-await using (NpgsqlCommand reset = new($"DROP TABLE IF EXISTS products; CREATE TABLE products (sku text primary key, description text not null, embedding vector({dimensions}))", connection))
-{
-    await reset.ExecuteNonQueryAsync();
-}
+await ExecuteAsync(connection, $"DROP TABLE IF EXISTS products_08; CREATE TABLE products_08 (sku text primary key, description text not null, embedding vector({dimensions}))");
 
 await InsertAsync(connection, "SKU-TEA", "masala tea hot drink beverage", tea.Vector.ToArray());
 await InsertAsync(connection, "SKU-MUG", "ceramic mug cup kitchenware", mug.Vector.ToArray());
 
-await using NpgsqlCommand search = new("SELECT sku FROM products ORDER BY embedding <=> $1 LIMIT 1", connection);
-search.Parameters.AddWithValue(new Vector(query.Vector.ToArray()));
-string? sku = (string?)await search.ExecuteScalarAsync();
-Console.WriteLine($"Nearest: {sku}");
+await SearchAsync(connection, generator, "hot drink");
+await SearchAsync(connection, generator, "kitchen cup");
+await SearchAsync(connection, generator, "");
+
+static async Task SearchAsync(NpgsqlConnection connection, IEmbeddingGenerator<string, Embedding<float>> generator, string query)
+{
+    if (string.IsNullOrWhiteSpace(query))
+    {
+        Console.WriteLine("Query '': rejected");
+        return;
+    }
+
+    Embedding<float> embedding = await generator.GenerateAsync(query);
+    await using NpgsqlCommand search = new("SELECT sku FROM products_08 ORDER BY embedding <=> $1 LIMIT 1", connection);
+    search.Parameters.AddWithValue(new Vector(embedding.Vector.ToArray()));
+    string? sku = (string?)await search.ExecuteScalarAsync();
+    Console.WriteLine($"Query '{query}': {sku}");
+}
+
+static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
+{
+    await using NpgsqlCommand command = new(sql, connection);
+    await command.ExecuteNonQueryAsync();
+}
 
 static async Task InsertAsync(NpgsqlConnection connection, string sku, string description, float[] embedding)
 {
-    await using NpgsqlCommand insert = new("INSERT INTO products (sku, description, embedding) VALUES ($1, $2, $3)", connection);
+    await using NpgsqlCommand insert = new("INSERT INTO products_08 (sku, description, embedding) VALUES ($1, $2, $3)", connection);
     insert.Parameters.AddWithValue(sku);
     insert.Parameters.AddWithValue(description);
     insert.Parameters.AddWithValue(new Vector(embedding));
@@ -114,8 +125,6 @@ static IEmbeddingGenerator<string, Embedding<float>> CreateGenerator()
 }
 ```
 
-The `<=>` operator is cosine distance. The nearest product for `hot drink` should be `SKU-TEA`.
-
 ### Step 3 – Build
 
 ```powershell
@@ -131,12 +140,14 @@ dotnet run
 ## 6. Expected Output
 
 ```text
-Nearest: SKU-TEA
+Query 'hot drink': SKU-TEA
+Query 'kitchen cup': SKU-MUG
+Query '': rejected
 ```
 
 ## 7. Verification
 
-1. Confirm the application prints `Nearest: SKU-TEA`.
-2. Confirm the `products` table exists in the pgvector database.
-3. Change the query to `kitchen cup` and confirm the nearest product can become `SKU-MUG`.
-4. Restore the original query.
+1. Confirm `hot drink` returns `SKU-TEA`.
+2. Confirm `kitchen cup` returns `SKU-MUG`.
+3. Confirm the empty query is rejected.
+4. Confirm table `products_08` exists in the pgvector database.

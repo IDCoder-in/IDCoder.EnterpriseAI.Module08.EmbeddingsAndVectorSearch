@@ -4,22 +4,24 @@
 
 Nearest-neighbor search can return a product from the wrong warehouse. **Metadata filtering** keeps only rows that match a field such as `warehouse = WH-NORTH` before or during the vector search.
 
-This lab stores warehouse metadata with each product and searches only `WH-NORTH`.
+This lab stores warehouse metadata in pgvector, searches `WH-NORTH` and `WH-SOUTH`, and rejects an unknown warehouse.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `FilteredVectorSearch`.
 
-When the application runs, the nearest `WH-NORTH` product for `hot drink` must be `SKU-TEA`. A `WH-SOUTH` mug must not be returned.
+The nearest `WH-NORTH` product for `hot drink` must be `SKU-TEA`. A `WH-SOUTH` search for `kitchen cup` must return `SKU-MUG`. An unknown warehouse must print `Warehouse WH-EAST: no rows`.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
+docker start learnpath-pgvector
 docker start learnpath-ollama
 ```
 
@@ -36,6 +38,8 @@ dotnet new console -n FilteredVectorSearch -f net10.0
 cd FilteredVectorSearch
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Npgsql --version 10.0.4
+dotnet add package Pgvector --version 0.3.2
 ```
 
 ### Step 2 – Replace Program.cs
@@ -43,29 +47,74 @@ dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
+using Npgsql;
 using OpenAI;
 using OpenAI.Embeddings;
-
-var catalog = new[]
-{
-    new { Sku = "SKU-TEA", Warehouse = "WH-NORTH", Text = "masala tea hot drink beverage" },
-    new { Sku = "SKU-MUG", Warehouse = "WH-NORTH", Text = "ceramic mug cup kitchenware" },
-    new { Sku = "SKU-MUG-SOUTH", Warehouse = "WH-SOUTH", Text = "ceramic mug cup kitchenware" }
-};
+using Pgvector;
 
 IEmbeddingGenerator<string, Embedding<float>> generator = CreateGenerator();
-Embedding<float> query = await generator.GenerateAsync("hot drink");
-
-var ranked = new List<(string Sku, string Warehouse, double Score)>();
-foreach (var item in catalog.Where(item => item.Warehouse == "WH-NORTH"))
+var products = new[]
 {
-    Embedding<float> embedding = await generator.GenerateAsync(item.Text);
-    ranked.Add((item.Sku, item.Warehouse, Cosine(query.Vector.Span, embedding.Vector.Span)));
+    new Product("SKU-TEA", "WH-NORTH", "masala tea hot drink beverage"),
+    new Product("SKU-MUG", "WH-SOUTH", "ceramic mug cup kitchenware"),
+    new Product("SKU-MUG-NORTH", "WH-NORTH", "travel mug insulated drinkware")
+};
+
+Embedding<float> first = await generator.GenerateAsync(products[0].Description);
+NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+builder.UseVector();
+await using NpgsqlDataSource dataSource = builder.Build();
+await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
+await connection.ReloadTypesAsync();
+await ExecuteAsync(connection, $"DROP TABLE IF EXISTS products_08_filter; CREATE TABLE products_08_filter (sku text primary key, warehouse text not null, description text not null, embedding vector({first.Vector.Length}))");
+
+foreach (Product product in products)
+{
+    Embedding<float> embedding = await generator.GenerateAsync(product.Description);
+    await InsertAsync(connection, product, embedding.Vector.ToArray());
 }
 
-var best = ranked.OrderByDescending(item => item.Score).First();
-Console.WriteLine($"Nearest: {best.Sku}");
-Console.WriteLine($"Warehouse: {best.Warehouse}");
+await SearchAsync(connection, generator, "WH-NORTH", "hot drink");
+await SearchAsync(connection, generator, "WH-SOUTH", "kitchen cup");
+await SearchAsync(connection, generator, "WH-EAST", "hot drink");
+
+static async Task SearchAsync(NpgsqlConnection connection, IEmbeddingGenerator<string, Embedding<float>> generator, string warehouse, string query)
+{
+    Embedding<float> embedding = await generator.GenerateAsync(query);
+    await using NpgsqlCommand search = new("""
+        SELECT sku FROM products_08_filter
+        WHERE warehouse = $1
+        ORDER BY embedding <=> $2
+        LIMIT 1
+        """, connection);
+    search.Parameters.AddWithValue(warehouse);
+    search.Parameters.AddWithValue(new Vector(embedding.Vector.ToArray()));
+    object? sku = await search.ExecuteScalarAsync();
+    if (sku is null)
+    {
+        Console.WriteLine($"Warehouse {warehouse}: no rows");
+        return;
+    }
+
+    Console.WriteLine($"Warehouse {warehouse} query '{query}': {sku}");
+}
+
+static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
+{
+    await using NpgsqlCommand command = new(sql, connection);
+    await command.ExecuteNonQueryAsync();
+}
+
+static async Task InsertAsync(NpgsqlConnection connection, Product product, float[] embedding)
+{
+    await using NpgsqlCommand insert = new("INSERT INTO products_08_filter (sku, warehouse, description, embedding) VALUES ($1, $2, $3, $4)", connection);
+    insert.Parameters.AddWithValue(product.Sku);
+    insert.Parameters.AddWithValue(product.Warehouse);
+    insert.Parameters.AddWithValue(product.Description);
+    insert.Parameters.AddWithValue(new Vector(embedding));
+    await insert.ExecuteNonQueryAsync();
+}
 
 static IEmbeddingGenerator<string, Embedding<float>> CreateGenerator()
 {
@@ -82,20 +131,7 @@ static IEmbeddingGenerator<string, Embedding<float>> CreateGenerator()
         .AsIEmbeddingGenerator();
 }
 
-static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
-{
-    double dot = 0;
-    double leftNorm = 0;
-    double rightNorm = 0;
-    for (int i = 0; i < left.Length; i++)
-    {
-        dot += left[i] * right[i];
-        leftNorm += left[i] * left[i];
-        rightNorm += right[i] * right[i];
-    }
-
-    return dot / (Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm));
-}
+sealed record Product(string Sku, string Warehouse, string Description);
 ```
 
 ### Step 3 – Build
@@ -113,13 +149,14 @@ dotnet run
 ## 6. Expected Output
 
 ```text
-Nearest: SKU-TEA
-Warehouse: WH-NORTH
+Warehouse WH-NORTH query 'hot drink': SKU-TEA
+Warehouse WH-SOUTH query 'kitchen cup': SKU-MUG
+Warehouse WH-EAST: no rows
 ```
 
 ## 7. Verification
 
-1. Confirm the nearest SKU is `SKU-TEA`.
-2. Confirm the warehouse is `WH-NORTH`.
-3. Confirm `SKU-MUG-SOUTH` is excluded by the filter.
-4. Change the filter to `WH-SOUTH` and confirm the result warehouse changes.
+1. Confirm `WH-NORTH` `hot drink` returns `SKU-TEA`.
+2. Confirm `WH-SOUTH` does not return a north-warehouse SKU.
+3. Confirm `WH-EAST` prints `no rows`.
+4. Confirm the filter is applied in SQL, not after an unfiltered nearest-neighbor search.

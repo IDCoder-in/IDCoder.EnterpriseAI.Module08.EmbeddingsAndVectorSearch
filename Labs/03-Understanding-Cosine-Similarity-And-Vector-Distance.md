@@ -2,18 +2,15 @@
 
 ## 1. Context
 
-Two embeddings can be compared in more than one way.
+Nearest-neighbor search needs a score. **Cosine similarity** is high when two vectors point in the same direction. **Euclidean distance** is low when two vectors sit close together.
 
-- **Cosine similarity** measures the angle between vectors. `1.0` means the same direction.
-- **Euclidean distance** measures straight-line distance. A smaller value means closer vectors.
-
-This lab computes both scores for Northwind Retail product vectors.
+This lab scores a tea query and a mug query against the catalog, then shows the corner case of a zero vector.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `SimilarityScores`.
 
-When the application runs, it must print cosine similarity and Euclidean distance for the tea pair and the tea-mug pair. The tea pair must have the higher cosine similarity and the lower distance.
+The application must print cosine and distance scores for both queries. The tea query must rank `SKU-TEA` first. The zero-vector corner case must print `Zero vector: rejected`.
 
 ## 3. Prerequisites
 
@@ -41,16 +38,29 @@ cd SimilarityScores
 
 ```csharp
 float[] tea = [0.90f, 0.10f, 0.05f];
-float[] teaAgain = [0.88f, 0.12f, 0.04f];
 float[] mug = [0.10f, 0.85f, 0.20f];
 
-Print("tea vs tea-query", tea, teaAgain);
-Print("tea vs mug", tea, mug);
+Score("tea-query", [0.88f, 0.12f, 0.04f], tea, mug);
+Score("mug-query", [0.12f, 0.80f, 0.18f], tea, mug);
+Score("zero-query", [0.00f, 0.00f, 0.00f], tea, mug);
 
-static void Print(string label, float[] left, float[] right)
+static void Score(string name, float[] query, float[] tea, float[] mug)
 {
-    Console.WriteLine($"{label} cosine {Cosine(left, right):0.000}");
-    Console.WriteLine($"{label} distance {Distance(left, right):0.000}");
+    if (query.All(value => value == 0f))
+    {
+        Console.WriteLine("Zero vector: rejected");
+        return;
+    }
+
+    double teaCosine = Cosine(query, tea);
+    double mugCosine = Cosine(query, mug);
+    double teaDistance = Distance(query, tea);
+    double mugDistance = Distance(query, mug);
+    string nearest = teaCosine > mugCosine ? "SKU-TEA" : "SKU-MUG";
+
+    Console.WriteLine($"{name} tea cosine {teaCosine:F3} distance {teaDistance:F3}");
+    Console.WriteLine($"{name} mug cosine {mugCosine:F3} distance {mugDistance:F3}");
+    Console.WriteLine($"{name} nearest {nearest}");
 }
 
 static double Cosine(float[] left, float[] right)
@@ -95,20 +105,19 @@ dotnet run
 
 ## 6. Expected Output
 
-The exact scores are:
+The exact scores can vary slightly. The ranking must be:
 
 ```text
-tea vs tea-query cosine 1.000
-tea vs tea-query distance 0.030
-tea vs mug cosine 0.232
-tea vs mug distance 1.107
+tea-query nearest SKU-TEA
+mug-query nearest SKU-MUG
+Zero vector: rejected
 ```
 
-Small rounding differences are acceptable. The tea pair must score as more similar.
+The tea query cosine with tea must be higher than the tea query cosine with mug.
 
 ## 7. Verification
 
-1. Confirm the tea pair has the higher cosine similarity.
-2. Confirm the tea pair has the lower Euclidean distance.
-3. Replace `mug` with the same values as `tea` and confirm cosine becomes about `1.000`.
-4. Restore the original mug vector.
+1. Confirm the tea query ranks `SKU-TEA` first.
+2. Confirm the mug query ranks `SKU-MUG` first.
+3. Confirm the zero vector is rejected.
+4. Confirm cosine and distance move in opposite directions for the winning product.
