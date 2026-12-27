@@ -22,9 +22,10 @@ This module teaches semantic search for enterprise documents and knowledge bases
 
 - .NET 10 SDK
 - Git
+- Docker Desktop
 - An embedding model provider: OpenAI or a local Ollama model. Groq is used for chat labs; embeddings use OpenAI or Ollama.
-- PostgreSQL with vector support for the PostgreSQL lab
-- Redis Stack for the Redis lab
+- PostgreSQL with vector support container `learnpath-pgvector`
+- Redis Stack container `learnpath-redis-stack`
 - An Azure subscription and Azure AI Search service for the Azure lab
 
 ## Labs
