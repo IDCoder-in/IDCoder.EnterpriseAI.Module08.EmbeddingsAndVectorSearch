@@ -2,44 +2,47 @@
 
 ## 1. Context
 
-Azure AI Search can store vectors and run nearest-neighbor queries in a managed service. The application needs:
+**Azure AI Search** is a search service in the cloud. You do not install or update anything. You describe an **index**, send your documents, and ask questions.
 
-- `AZURE_SEARCH_ENDPOINT`
-- `AZURE_SEARCH_KEY`
-- `AZURE_SEARCH_INDEX`
+> **Concept – rent or build.** With PostgreSQL (Lab 05) you own the kitchen and cook yourself. Azure AI Search is a rented kitchen with staff: word search, vector search, hybrid search and filters are ready. You pay a monthly price, even if nobody searches.
 
-This LearnPath also keeps a local path so the lab can run on a laptop. When the Azure variables are missing, the application searches the same catalog in local pgvector and prints `Provider: local-pgvector`.
+| Word | Meaning | In a database |
+|---|---|---|
+| **Index** | The place where documents are stored | Table |
+| **Field** | A property with a type | Column |
+| **Attribute** | What a field may be used for: *searchable*, *filterable* ... | Index on a column |
+| **Vector profile** | Which algorithm searches the vectors | HNSW index |
 
 ## 2. Goal
 
-Create a .NET 10 console application named `AzureVectorSearch`.
-
-When Azure AI Search is configured, the application must print a nearest SKU for `hot drink`.
-
-When Azure is not configured, the application must search local pgvector and print `SKU-TEA` for `hot drink`.
-
-When the application is forced into Azure mode with a missing variable, it must stop with an error that names the missing variable.
+- Describe an index, and understand each field attribute.
+- Build three kinds of requests: word, vector and hybrid.
+- See which settings must fit together, before anything is sent to Azure.
+- Run the same code against a real service, if you have one.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- An OpenAI API key, or Ollama with `nomic-embed-text`
-- Optional Azure AI Search service
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), or an OpenAI API key. Groq has no embedding model in this LearnPath
+
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
-dotnet --version
-docker start learnpath-pgvector
+docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
 docker start learnpath-ollama
-$env:AZURE_SEARCH_ENDPOINT = "https://<service>.search.windows.net"
-$env:AZURE_SEARCH_KEY = "<your-admin-key>"
-$env:AZURE_SEARCH_INDEX = "northwind-products"
+docker exec learnpath-ollama ollama pull nomic-embed-text
 ```
 
-Never commit the key. Leave the Azure variables unset to use the local path.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
 
-This lab is self-contained.
+```powershell
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
+
+**Without an Azure account** you can do Steps 1 to 4. They build and check everything locally. **With an account**, Step 5 creates a real index. The *Free* tier is enough for this lab. You need the endpoint and an admin key from the Azure portal.
 
 ## 4. Step-by-Step Practice
 
@@ -48,212 +51,365 @@ This lab is self-contained.
 ```powershell
 mkdir C:\LearnPath\Module08\Lab06
 cd C:\LearnPath\Module08\Lab06
-dotnet new console -n AzureVectorSearch -f net10.0
-cd AzureVectorSearch
-dotnet add package Azure.Search.Documents --version 12.1.0
+dotnet new console -n AzureSearchBasics -f net10.0
+cd AzureSearchBasics
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
-dotnet add package Npgsql --version 10.0.4
-dotnet add package Pgvector --version 0.3.2
+dotnet add package Azure.Search.Documents --version 12.1.0
 ```
 
-### Step 2 – Replace Program.cs
+**Replace the entire file:** `Program.cs`
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+```
+
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
+
+**Create:** `Embed.cs`
 
 ```csharp
 using System.ClientModel;
+using Microsoft.Extensions.AI;
+using OpenAI;
+
+public static class Embed
+{
+    public static IEmbeddingGenerator<string, Embedding<float>> Generator { get; } = Create();
+
+    public static async Task<float[]> TextAsync(string text) =>
+        (await Generator.GenerateAsync(text)).Vector.ToArray();
+
+    // 1.0 = same direction (same meaning), near 0 = unrelated.
+    public static double Cosine(float[] a, float[] b)
+    {
+        double dot = 0, lengthA = 0, lengthB = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            dot += a[i] * b[i];
+            lengthA += a[i] * a[i];
+            lengthB += b[i] * b[i];
+        }
+        return dot / (Math.Sqrt(lengthA) * Math.Sqrt(lengthB));
+    }
+
+    private static IEmbeddingGenerator<string, Embedding<float>> Create()
+    {
+        string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(openAiKey))
+            return new OpenAIClient(openAiKey)
+                .GetEmbeddingClient("text-embedding-3-small").AsIEmbeddingGenerator();
+
+        OpenAIClientOptions local = new() { Endpoint = new Uri("http://localhost:11434/v1") };
+        return new OpenAIClient(new ApiKeyCredential("ollama"), local)
+            .GetEmbeddingClient("nomic-embed-text").AsIEmbeddingGenerator();
+    }
+}
+```
+
+`Embed.cs` is plumbing. It picks an embedding provider (OpenAI, otherwise local Ollama) and offers `Embed.TextAsync(text)` and `Embed.Cosine(a, b)`.
+
+### Step 2 – Describe the index
+
+> **Concept – attributes.** A field can do only what you allow. If `Price` is not *filterable*, a filter on it fails. Most attributes cannot be changed later. You must then create a new index and send all documents again, so plan them first.
+
+**Create:** `IndexPlan.cs`
+
+```csharp
+using Azure.Search.Documents.Indexes.Models;
+
+public static class IndexPlan
+{
+    public const string Name = "learnpath-products";
+
+    public static SearchIndex Create(int dimensions) => new(Name)
+    {
+        Fields =
+        [
+            new SimpleField("id", SearchFieldDataType.String) { IsKey = true },
+            new SearchableField("name"),                                                           // word search
+            new SimpleField("price", SearchFieldDataType.Double) { IsFilterable = true, IsSortable = true },
+            new VectorSearchField("embedding", dimensions, "fast")                                 // vector search
+        ],
+        VectorSearch = new VectorSearch
+        {
+            Profiles = { new VectorSearchProfile("fast", "hnsw") },                                // profile -> algorithm
+            Algorithms = { new HnswAlgorithmConfiguration("hnsw") }
+        }
+    };
+
+    public static Task RunAsync()
+    {
+        Console.WriteLine($"{"field",-10} {"type",-24} words filter vector");
+        foreach (SearchField f in Create(768).Fields)
+            Console.WriteLine($"{f.Name,-10} {f.Type.ToString().Replace("Edm.", ""),-24} {Mark(f.IsSearchable == true && f.VectorSearchDimensions is null)}     {Mark(f.IsFilterable == true)}      {f.VectorSearchDimensions?.ToString() ?? "-"}");
+        return Task.CompletedTask;
+        static string Mark(bool yes) => yes ? "x" : "-";
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "1") await IndexPlan.RunAsync();
+```
+
+```powershell
+dotnet run -- 1
+```
+
+Output:
+
+```text
+field      type                     words filter vector
+id         String                   -     -      -
+name       String                   x     -      -
+price      Double                   -     x      -
+embedding  Collection(Single)       -     -      768
+```
+
+Each field has its job: `name` for words, `price` for filters, `embedding` for meaning.
+
+### Step 3 – Check the plan before you send it
+
+> **Concept.** Three settings must fit together: the **size** of the vector field and of your model, the **profile name** of the field, and the **algorithm name** of the profile. Finding a mistake locally is faster than reading an error from the cloud.
+
+**Create:** `CheckPlan.cs`
+
+```csharp
+using Azure.Search.Documents.Indexes.Models;
+
+public static class CheckPlan
+{
+    private static List<string> Problems(SearchIndex index, int modelSize)
+    {
+        List<string> problems = [];
+        if (index.Fields.Count(f => f.IsKey == true) != 1) problems.Add("exactly one key field is needed");
+        foreach (SearchField f in index.Fields.Where(f => f.VectorSearchDimensions is not null))
+        {
+            if (f.VectorSearchDimensions != modelSize) problems.Add($"field '{f.Name}' has {f.VectorSearchDimensions} numbers, the model returns {modelSize}");
+            VectorSearchProfile? profile = index.VectorSearch.Profiles.FirstOrDefault(p => p.Name == f.VectorSearchProfileName);
+            if (profile is null) problems.Add($"profile '{f.VectorSearchProfileName}' does not exist");
+            else if (index.VectorSearch.Algorithms.All(a => a.Name != profile.AlgorithmConfigurationName)) problems.Add($"algorithm '{profile.AlgorithmConfigurationName}' does not exist");
+        }
+        return problems;
+    }
+
+    public static async Task RunAsync()
+    {
+        int size = (await Embed.TextAsync("size")).Length;
+        SearchIndex good = IndexPlan.Create(size);
+        SearchIndex wrongModel = IndexPlan.Create(1000);
+        SearchIndex noProfile = IndexPlan.Create(size);
+        noProfile.VectorSearch.Profiles.Clear();
+
+        foreach (var (label, index) in new[] { ("good plan", good), ("other model", wrongModel), ("profile forgotten", noProfile) })
+            Console.WriteLine($"{label,-18}: {(Problems(index, size) is { Count: > 0 } p ? string.Join("; ", p) : "OK")}");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await CheckPlan.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+good plan         : OK
+other model       : field 'embedding' has 1000 numbers, the model returns 768
+profile forgotten : profile 'fast' does not exist
+```
+
+### Step 4 – Three kinds of requests
+
+> **Concept.** One method, `SearchAsync(text, options)`, does everything:
+>
+> - only a **text**: word search
+> - only a **vector**: semantic search
+> - **both**: hybrid search. The service merges the two result lists by itself (Lab 09 explains how).
+
+**Create:** `Requests.cs`
+
+```csharp
+using Azure.Search.Documents;
+using Azure.Search.Documents.Models;
+
+public static class Requests
+{
+    public static async Task<(string Label, string? Text, SearchOptions Options)[]> BuildAsync(string question, double maxPrice)
+    {
+        float[] vector = await Embed.TextAsync(question);
+        VectorizedQuery Meaning() => new(vector) { KNearestNeighborsCount = 3, Fields = { "embedding" } };
+
+        SearchOptions words = new() { Size = 2 };
+        SearchOptions meaning = new() { Size = 2, VectorSearch = new() { Queries = { Meaning() } } };
+        SearchOptions both = new() { Size = 2, Filter = SearchFilter.Create($"price le {maxPrice}"), VectorSearch = new() { Queries = { Meaning() } } };
+        foreach (SearchOptions o in new[] { words, meaning, both }) o.Select.Add("name");
+        return [("words", question, words), ("meaning", null, meaning), ("both + filter", question, both)];
+    }
+
+    public static async Task RunAsync()
+    {
+        foreach (var (label, text, o) in await BuildAsync("boil water quickly", 30))
+            Console.WriteLine($"{label,-14} text: {(text is null ? "-" : $"'{text}'"),-22} vectors: {o.VectorSearch?.Queries.Count ?? 0}  filter: {o.Filter ?? "-"}");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await Requests.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+words          text: 'boil water quickly'   vectors: 0  filter: -
+meaning        text: -                      vectors: 1  filter: -
+both + filter  text: 'boil water quickly'   vectors: 1  filter: price le 30
+```
+
+`SearchFilter.Create` inserts values safely, like a parameter in SQL. `le` means *less than or equal*. (`eq`, `lt`, `ge` exist too.)
+
+### Step 5 – With a real service
+
+> **Concept.** The real way has four steps: create the index, upload the documents, search, and clean up. An admin **key** may do everything, so it stays in an environment variable and never in the code.
+
+**Create:** `RealService.cs`
+
+```csharp
 using Azure;
 using Azure.Search.Documents;
 using Azure.Search.Documents.Indexes;
-using Azure.Search.Documents.Indexes.Models;
 using Azure.Search.Documents.Models;
-using Microsoft.Extensions.AI;
-using Npgsql;
-using OpenAI;
-using OpenAI.Embeddings;
-using Pgvector;
 
-IEmbeddingGenerator<string, Embedding<float>> generator = CreateGenerator();
-float[] tea = (await generator.GenerateAsync("masala tea hot drink beverage")).Vector.ToArray();
-float[] mug = (await generator.GenerateAsync("ceramic mug cup kitchenware")).Vector.ToArray();
-
-string? endpoint = Environment.GetEnvironmentVariable("AZURE_SEARCH_ENDPOINT");
-string? key = Environment.GetEnvironmentVariable("AZURE_SEARCH_KEY");
-string? indexName = Environment.GetEnvironmentVariable("AZURE_SEARCH_INDEX");
-bool azureReady = !string.IsNullOrWhiteSpace(endpoint) && !string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(indexName);
-
-if (azureReady)
+public static class RealService
 {
-    Console.WriteLine("Provider: azure-search");
-    await SearchAzureAsync(endpoint!, key!, indexName!, tea, mug, generator);
-}
-else
-{
-    Console.WriteLine("Provider: local-pgvector");
-    await SearchLocalAsync(tea, mug, generator);
-}
-
-if (args.Contains("--require-azure") && !azureReady)
-{
-    throw new InvalidOperationException("AZURE_SEARCH_ENDPOINT is required.");
-}
-
-static async Task SearchAzureAsync(
-    string endpoint,
-    string key,
-    string indexName,
-    float[] tea,
-    float[] mug,
-    IEmbeddingGenerator<string, Embedding<float>> generator)
-{
-    SearchIndexClient indexClient = new(new Uri(endpoint), new AzureKeyCredential(key));
-    SearchIndex index = new(indexName)
+    public static async Task RunAsync()
     {
-        Fields =
+        string? endpoint = Environment.GetEnvironmentVariable("AZURE_SEARCH_ENDPOINT"), key = Environment.GetEnvironmentVariable("AZURE_SEARCH_KEY");
+        if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(key))
         {
-            new SimpleField("sku", SearchFieldDataType.String) { IsKey = true, IsFilterable = true },
-            new SearchableField("description"),
-            new SearchField("embedding", SearchFieldDataType.Collection(SearchFieldDataType.Single))
-            {
-                IsSearchable = true,
-                VectorSearchDimensions = tea.Length,
-                VectorSearchProfileName = "product-profile"
-            }
-        },
-        VectorSearch = new VectorSearch
-        {
-            Profiles = { new VectorSearchProfile("product-profile", "product-hnsw") },
-            Algorithms = { new HnswAlgorithmConfiguration("product-hnsw") }
+            Console.WriteLine("Skipped: set AZURE_SEARCH_ENDPOINT and AZURE_SEARCH_KEY to use a real service.");
+            return;
         }
-    };
-    await indexClient.CreateOrUpdateIndexAsync(index);
 
-    SearchClient searchClient = indexClient.GetSearchClient(indexName);
-    await searchClient.MergeOrUploadDocumentsAsync(new[]
-    {
-        new SearchDocument { ["sku"] = "SKU-TEA", ["description"] = "masala tea hot drink beverage", ["embedding"] = tea },
-        new SearchDocument { ["sku"] = "SKU-MUG", ["description"] = "ceramic mug cup kitchenware", ["embedding"] = mug }
-    });
+        SearchIndexClient admin = new(new Uri(endpoint), new AzureKeyCredential(key));
+        await admin.CreateOrUpdateIndexAsync(IndexPlan.Create((await Embed.TextAsync("size")).Length));
+        SearchClient client = admin.GetSearchClient(IndexPlan.Name);
 
-    await PrintAzureNearestAsync(searchClient, generator, "hot drink");
-    await PrintAzureNearestAsync(searchClient, generator, "kitchen cup");
-}
+        List<SearchDocument> documents = [];
+        foreach (var (id, name, price) in new[] { ("1", "Electric kettle, 1.5 litres", 49.90), ("2", "Travel kettle, 0.5 litres", 19.90), ("3", "Wool blanket for cold evenings", 35.00) })
+            documents.Add(new SearchDocument { ["id"] = id, ["name"] = name, ["price"] = price, ["embedding"] = await Embed.TextAsync(name) });
+        await client.UploadDocumentsAsync(documents);
+        await Task.Delay(2000);                                      // new documents become visible after a short time
 
-static async Task PrintAzureNearestAsync(SearchClient searchClient, IEmbeddingGenerator<string, Embedding<float>> generator, string query)
-{
-    float[] vector = (await generator.GenerateAsync(query)).Vector.ToArray();
-    SearchOptions options = new()
-    {
-        VectorSearch = new()
+        foreach (var (label, text, options) in await Requests.BuildAsync("boil water quickly", 30))
         {
-            Queries = { new VectorizedQuery(vector) { KNearestNeighborsCount = 1, Fields = { "embedding" } } }
+            Console.WriteLine(label);
+            SearchResults<SearchDocument> results = await client.SearchAsync<SearchDocument>(text, options);
+            await foreach (SearchResult<SearchDocument> hit in results.GetResultsAsync())
+                Console.WriteLine($"   {hit.Score:0.000}  {hit.Document["name"]}");
         }
-    };
-    SearchResults<SearchDocument> results = await searchClient.SearchAsync<SearchDocument>(null, options);
-    await foreach (SearchResult<SearchDocument> result in results.GetResultsAsync())
-    {
-        Console.WriteLine($"Query '{query}': {result.Document["sku"]}");
+        await admin.DeleteIndexAsync(IndexPlan.Name);                // clean up
     }
-}
-
-static async Task SearchLocalAsync(float[] tea, float[] mug, IEmbeddingGenerator<string, Embedding<float>> generator)
-{
-    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
-    builder.UseVector();
-    await using NpgsqlDataSource dataSource = builder.Build();
-    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
-    await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
-    await connection.ReloadTypesAsync();
-    await ExecuteAsync(connection, $"DROP TABLE IF EXISTS products_08_azurefallback; CREATE TABLE products_08_azurefallback (sku text primary key, embedding vector({tea.Length}))");
-    await InsertAsync(connection, "SKU-TEA", tea);
-    await InsertAsync(connection, "SKU-MUG", mug);
-    await PrintLocalNearestAsync(connection, generator, "hot drink");
-    await PrintLocalNearestAsync(connection, generator, "kitchen cup");
-    await PrintLocalNearestAsync(connection, generator, "");
-}
-
-static async Task PrintLocalNearestAsync(NpgsqlConnection connection, IEmbeddingGenerator<string, Embedding<float>> generator, string query)
-{
-    if (string.IsNullOrWhiteSpace(query))
-    {
-        Console.WriteLine("Query '': rejected");
-        return;
-    }
-
-    float[] vector = (await generator.GenerateAsync(query)).Vector.ToArray();
-    await using NpgsqlCommand search = new("SELECT sku FROM products_08_azurefallback ORDER BY embedding <=> $1 LIMIT 1", connection);
-    search.Parameters.AddWithValue(new Vector(vector));
-    Console.WriteLine($"Query '{query}': {await search.ExecuteScalarAsync()}");
-}
-
-static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
-{
-    await using NpgsqlCommand command = new(sql, connection);
-    await command.ExecuteNonQueryAsync();
-}
-
-static async Task InsertAsync(NpgsqlConnection connection, string sku, float[] embedding)
-{
-    await using NpgsqlCommand insert = new("INSERT INTO products_08_azurefallback (sku, embedding) VALUES ($1, $2)", connection);
-    insert.Parameters.AddWithValue(sku);
-    insert.Parameters.AddWithValue(new Vector(embedding));
-    await insert.ExecuteNonQueryAsync();
-}
-
-static IEmbeddingGenerator<string, Embedding<float>> CreateGenerator()
-{
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
-    {
-        return new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator();
-    }
-
-    return new EmbeddingClient(
-        model: "nomic-embed-text",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIEmbeddingGenerator();
 }
 ```
 
-### Step 3 – Build
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await RealService.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 4
 ```
+
+Output **without** Azure settings:
+
+```text
+Skipped: set AZURE_SEARCH_ENDPOINT and AZURE_SEARCH_KEY to use a real service.
+```
+
+With your own service:
+
+```powershell
+$env:AZURE_SEARCH_ENDPOINT = "https://<your-service>.search.windows.net"
+$env:AZURE_SEARCH_KEY = "<your-admin-key>"
+dotnet run -- 4
+```
+
+**What to expect.** The word search finds nothing, because no product name contains *boil*, *water* or *quickly*. The vector search puts the kettles first. With the filter, only the travel kettle is left. The scores of the three kinds have different scales and cannot be compared with each other.
+
+> This lab was tested without an Azure account. Steps 2 to 4 were executed as shown. Step 5 was compiled, but not run against a real service.
 
 ## 5. Execution
 
-Local path:
+Run every part in order:
 
 ```powershell
 dotnet run
 ```
 
-Azure required-variable corner case:
+Or run one part, for example part 2:
 
 ```powershell
-dotnet run -- --require-azure
+dotnet run -- 2
+```
+
+Your finished `Program.cs`:
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await IndexPlan.RunAsync();
+if (only is "all" or "2") await CheckPlan.RunAsync();
+if (only is "all" or "3") await Requests.RunAsync();
+if (only is "all" or "4") await RealService.RunAsync();
 ```
 
 ## 6. Expected Output
 
-Local path:
+Parts 1 to 3 need no Azure account. The vector size depends on your embedding model.
 
-```text
-Provider: local-pgvector
-Query 'hot drink': SKU-TEA
-Query 'kitchen cup': SKU-MUG
-Query '': rejected
-```
-
-If Azure is configured, the provider line is `Provider: azure-search` and the nearest SKUs still follow the same queries.
-
-If you pass `--require-azure` without Azure variables, the application throws `AZURE_SEARCH_ENDPOINT is required.`
+| You need | Choose |
+|---|---|
+| Vectors next to your business data | PostgreSQL + pgvector |
+| A managed service with word, vector and hybrid search | Azure AI Search |
+| A small demo | A list in memory |
 
 ## 7. Verification
 
-1. Run without Azure variables and confirm the local provider prints `SKU-TEA` for `hot drink`.
-2. Confirm `kitchen cup` returns `SKU-MUG` on the local path.
-3. Confirm the empty query is rejected on the local path.
-4. Run `dotnet run -- --require-azure` with Azure variables unset and confirm the named error.
-5. If you have Azure AI Search, set the three variables and confirm `Provider: azure-search`.
+1. Part 1: only `price` can be filtered.
+2. Part 2: two plans are rejected with a clear reason.
+3. Part 3: only the third request has a text **and** a vector.
+4. **Try it.** Add a filterable field `stock` to the plan and use it in a filter: `price le 30 and stock gt 0`.
+5. **Think.** Your web page calls the search directly from the browser. Which key would you have to put there, and why is that a bad idea? (Everybody could read it. Call the service from your server.)
+
+**Key takeaways**
+
+- Plan the fields and their attributes before you create the index.
+- Size, profile and algorithm must fit together.
+- Text, vector or both: that is the difference between word, semantic and hybrid search.
+
+Next: [Lab 07 – Implementing Vector Search Using Redis](07-Implementing-Vector-Search-Using-Redis.md)
